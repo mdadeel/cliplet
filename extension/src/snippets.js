@@ -1,7 +1,7 @@
-// Snippets (docs/15 §2.1): user-authored, frequently used text. The ONE
-// thing Cliplet persists — and deliberately so: snippets are written by the
-// user on purpose, which puts them outside the D3 rule (clipboard residue
-// never touches disk). The file lives in $XDG_CONFIG_HOME/cliplet/ and is
+// Snippets (docs/15 §2.1): user-authored, frequently used text. Always
+// saved — deliberately so: snippets are written by the user on purpose,
+// which puts them outside the D3 rule (clipboard residue stays off disk
+// unless persist-history is turned on; see persist.js). The file lives in $XDG_CONFIG_HOME/cliplet/ and is
 // owner-only (0600 in a 0700 directory; see privateFiles.js).
 //
 // No shell imports; used by both the shell process and the prefs process.

@@ -74,9 +74,12 @@ class ClipletIndicator extends PanelMenu.Button {
     // Menu activation closes the menu and releases its grab; opening the
     // modal popup in the same cycle can grab-battle, so defer one idle tick.
     _defer(cb) {
-        const id = GLib.idle_add_once(GLib.PRIORITY_DEFAULT, () => {
+        // idle_add + SOURCE_REMOVE (one shot) so the source id is returned
+        // and destroy() can remove a callback that has not run yet
+        const id = GLib.idle_add(GLib.PRIORITY_DEFAULT, () => {
             this._deferIds.delete(id);
             cb();
+            return GLib.SOURCE_REMOVE;
         });
         this._deferIds.add(id);
     }
