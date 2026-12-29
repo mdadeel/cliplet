@@ -43,6 +43,7 @@ const { TRANSFORMS } = await import(`${SRC}/transforms.js`);
 const { HistoryPersist } = await import(`${SRC}/persist.js`);
 const { Snippets } = await import(`${SRC}/snippets.js`);
 const { restrictToOwner } = await import(`${SRC}/privateFiles.js`);
+const rules = await import(`${SRC}/captureRules.js`);
 
 // ---------------------------------------------------------------- framework
 let pass = 0, fail = 0;
@@ -407,6 +408,85 @@ it('restores a persisted session without re-saving it', () => {
     eq(dirty, 0, 'restore must not schedule a save');
     eq(s.pins.length, 1);
     eq(s.recent.length, 1);
+});
+
+// ============================================================ capture rules
+describe('capture rules (privacy gates, pure)');
+
+it('flags the password-manager hint before any read and hides it from the targets', () => {
+    const r = rules.classifyOffer(['text/plain', rules.HINT_MIME, 'UTF8_STRING']);
+    eq(r.sensitive, true, 'sensitive');
+    eq(r.visibleMimes.join(','), 'UTF8_STRING,text/plain', 'visible targets, sorted, hint removed');
+    eq(rules.classifyOffer(['text/plain']).sensitive, false, 'no hint');
+    eq(rules.classifyOffer(null).visibleMimes.length, 0, 'null offer');
+});
+
+it('recognises every text-readable target and separates image targets', () => {
+    for (const m of ['text/plain;charset=utf-8', 'UTF8_STRING', 'STRING', 'TEXT', 'COMPOUND_TEXT',
+        'text/uri-list', 'x-special/gnome-copied-files'])
+        eq(rules.classifyOffer([m]).hasText, true, m);
+    const img = rules.classifyOffer(['image/png', 'image/jpeg', 'application/x-foo']);
+    eq(img.hasText, false, 'image-only offer has no text');
+    eq(img.imageMimes.join(','), 'image/jpeg,image/png', 'image targets');
+    eq(rules.classifyOffer(['application/x-foo']).imageMimes.length, 0, 'opaque offer');
+});
+
+it('suppresses the hint-less re-offer only inside the window, from a memory source, with nothing captured since', () => {
+    const base = { wasOwnSet: false, capturedSinceHint: false, now: 1000, lastHintedAt: 990, isMemorySource: true };
+    eq(rules.isLikelyReoffer(base), true, 'classic re-offer');
+    eq(rules.isLikelyReoffer({ ...base, wasOwnSet: true }), false, 'our own write');
+    eq(rules.isLikelyReoffer({ ...base, capturedSinceHint: true }), false, 'a real copy happened since');
+    eq(rules.isLikelyReoffer({ ...base, isMemorySource: false }), false, 'live client source');
+    eq(rules.isLikelyReoffer({ ...base, now: 990 + rules.REOFFER_WINDOW_S }), false, 'window closed');
+    eq(rules.isLikelyReoffer({ ...base, lastHintedAt: 0, now: 123456 }), false, 'never hinted');
+});
+
+it('masks whole-string secret shapes and documents what it cannot see', () => {
+    // built at runtime so the repo holds no secret-shaped literals
+    const shapes = [
+        `-----BEGIN ${'OPENSSH '}PRIVATE KEY-----\nabc`,
+        `eyJ${'a'.repeat(10)}.${'b'.repeat(10)}.sig`,
+        `AKIA${'A'.repeat(16)}`,
+        `ghp_${'A'.repeat(36)}`,
+        `sk-${'a'.repeat(24)}`,
+        `xoxb-${'1'.repeat(10)}`,
+        'Q'.repeat(40),
+    ];
+    for (const t of shapes) eq(rules.looksLikeSecret(t), true, `${t.slice(0, 6)}… must be masked`);
+    eq(rules.looksLikeSecret('see you at 3'), false, 'ordinary text');
+    eq(rules.looksLikeSecret(`token: ghp_${'A'.repeat(36)}`), false, 'not anchored: embedded token is not recognised');
+    eq(rules.looksLikeSecret('hunter2'), false, 'short passwords without a hint are not recognised (README says so)');
+});
+
+it('truncates at the cap without splitting a surrogate pair', () => {
+    eq(rules.truncateText('abc', 3).truncated, false, 'at cap');
+    const cut = rules.truncateText('abcdef', 4);
+    eq(cut.text, 'abcd');
+    eq(cut.truncated, true);
+    const emoji = rules.truncateText('ab\u{1F602}cd', 3);   // cap lands between the two halves
+    eq(emoji.text, 'ab', 'high surrogate dropped with its pair');
+    eq(emoji.truncated, true);
+    eq(rules.truncateText('abc', 0).text, '', 'zero cap');
+});
+
+it('normalises file copies to one URI per line', () => {
+    const nautilus = rules.normalizeFileCopy('x-special/gnome-copied-files\ncopy\nfile:///a\0file:///b\0');
+    eq(nautilus.kind, 'files');
+    eq(nautilus.text, 'file:///a\nfile:///b');
+    eq(rules.normalizeFileCopy('x-special/gnome-copied-files\ncut\nfile:///c').text, 'file:///c', 'cut marker');
+    const bare = rules.normalizeFileCopy('notes\nfile:///home/u/x.txt');
+    eq(bare.kind, 'files', 'a file:// line anywhere');
+    eq(bare.text, 'notes\nfile:///home/u/x.txt', 'bare lists are kept as-is');
+    eq(rules.normalizeFileCopy('https://example.org').kind, null, 'not a file copy');
+});
+
+it('excludes apps by name or desktop id, case-insensitively', () => {
+    const list = ['keepassxc', '', 'Org.Gnome.Terminal'];
+    eq(rules.isExcludedApp(list, 'KeePassXC', ''), true, 'by name');
+    eq(rules.isExcludedApp(list, 'Terminal', 'org.gnome.Terminal.desktop'), true, 'by id');
+    eq(rules.isExcludedApp(list, 'gedit', 'org.gnome.gedit.desktop'), false, 'not listed');
+    eq(rules.isExcludedApp([''], 'anything', 'any.id'), false, 'empty entries match nothing');
+    eq(rules.isExcludedApp(null, 'x', 'y'), false, 'no list');
 });
 
 // ============================================================== persistence
