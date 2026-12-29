@@ -20,13 +20,14 @@ export function isAvailable() {
 }
 
 // Recognize PNG bytes with tesseract (stdin → stdout). callback(text|null).
-function recognize(pngBytes, lang, callback) {
+// `cancellable` stops the wait for output (disable() during a recognition).
+function recognize(pngBytes, lang, cancellable, callback) {
     try {
         const subprocess = Gio.Subprocess.new(
             ['tesseract', 'stdin', 'stdout', '-l', lang],
             Gio.SubprocessFlags.STDIN_PIPE | Gio.SubprocessFlags.STDOUT_PIPE |
             Gio.SubprocessFlags.STDERR_SILENCE);
-        subprocess.communicate_utf8_async(GLib.Bytes.new(pngBytes), null, (proc, res) => {
+        subprocess.communicate_utf8_async(GLib.Bytes.new(pngBytes), cancellable, (proc, res) => {
             try {
                 const [stdout] = proc.communicate_utf8_finish(res);
                 callback(proc.get_exit_status() === 0 ? stdout : null);
@@ -55,6 +56,8 @@ export class Ocr {
         this._onDone = onDone;          // () => void (e.g. reopen popup)
         this._root = null;
         this._grab = null;
+        this._cancellable = null;   // recognition in flight
+        this._destroyed = false;
     }
 
     // Entry point: start an area selection. Any failure is a toast, never a
@@ -141,6 +144,10 @@ export class Ocr {
         const shot = new Shell.Screenshot();
         shot.screenshot_area(monitor.x + rect.x, monitor.y + rect.y, rect.w, rect.h,
             stream, (s, res) => {
+                if (this._destroyed) {
+                    try { s.screenshot_area_finish(res); } catch { /* ignore */ }
+                    return;
+                }
                 try {
                     s.screenshot_area_finish(res);
                     stream.close(null);
@@ -156,7 +163,12 @@ export class Ocr {
 
     _recognize(pngBytes) {
         const lang = this._settings.get_string('ocr-language') || 'eng';
-        recognize(pngBytes.get_data(), lang, (text) => {
+        this._cancellable?.cancel();
+        const cancellable = new Gio.Cancellable();
+        this._cancellable = cancellable;
+        recognize(pngBytes.get_data(), lang, cancellable, (text) => {
+            if (cancellable.is_cancelled() || this._destroyed) return;
+            this._cancellable = null;
             if (text === null || text.trim().length === 0) {
                 this._onToast('OCR found no text');
                 return;
@@ -190,6 +202,9 @@ export class Ocr {
     }
 
     destroy() {
+        this._destroyed = true;
+        this._cancellable?.cancel();
+        this._cancellable = null;
         this._teardown();
     }
 }

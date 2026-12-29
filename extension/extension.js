@@ -1,9 +1,13 @@
 // Cliplet — clipboard history + emoji picker in one popup shell.
-// Review build: text-only capture (D4 deferred), memory-only store (D3),
-// no network, no persistence, extension-only architecture (D6).
+// Captures text, file lists and (opt-in) images into a memory store; no
+// network, extension-only architecture (D6). History persistence is opt-in
+// (persist-history: text only, masked entries and images never written,
+// file deleted when the setting is turned off). Snippets and the jot pad
+// are user-authored and saved under ~/.config/cliplet/ (owner-only).
 //
 // enable()/disable() symmetry is the acceptance checklist (§4.5): every
-// resource acquired here is released in disable().
+// resource acquired here is released in disable(), including pending
+// main-loop sources such as shortcut-grab retries.
 
 import GLib from 'gi://GLib';
 
@@ -33,6 +37,7 @@ export default class ClipletExtension extends Extension {
         const settings = this.getSettings();
         this._settings = settings;
         this._grabSeq = new Map();   // id -> retry token (per shortcut!)
+        this._grabRetryIds = new Map();   // id -> pending retry source
 
         // store fires _dirty on every mutation; persistence debounces it
         this._store = new MemoryStore(settings.get_int('history-size'),
@@ -149,6 +154,13 @@ export default class ClipletExtension extends Extension {
         }
         this._watchers = [];
 
+        // pending grab retries must not fire into a disabled extension (or
+        // match a token of the next enable())
+        for (const sourceId of this._grabRetryIds?.values() ?? [])
+            GLib.source_remove(sourceId);
+        this._grabRetryIds = null;
+        this._grabSeq = null;
+
         this._indicator?.destroy();
         this._indicator = null;
 
@@ -207,6 +219,7 @@ export default class ClipletExtension extends Extension {
     // final outcome: via onSettled when the caller wants custom reporting,
     // otherwise as an actionable notification.
     _grabShortcut(id, onSettled = null) {
+        if (!this._settings) return;   // e.g. a notification action after disable()
         const key = id === 'clipboard' ? 'shortcut-clipboard' : 'shortcut-emoji';
         const accel = this._settings.get_string(key);
         if (!accel) return;
@@ -220,23 +233,32 @@ export default class ClipletExtension extends Extension {
         // Per-id: a single shared token meant the 'emoji' grab taken right
         // after the 'clipboard' grab cancelled the clipboard retry chain —
         // and with it the conflict report, so a held Super+V failed silently.
+        // A newer grab for the same id also removes the older chain's
+        // pending retry source, and disable() removes all of them.
         const seq = (this._grabSeq.get(id) || 0) + 1;
         this._grabSeq.set(id, seq);
+        const pending = this._grabRetryIds.get(id);
+        if (pending) {
+            GLib.source_remove(pending);
+            this._grabRetryIds.delete(id);
+        }
         const settle = (result) => {
             if (onSettled) onSettled(accel, result);
             else this._reportGrab(id, accel, result);
         };
         const attempt = (i) => {
-            if (seq !== this._grabSeq.get(id)) return;
+            if (!this._grabSeq || seq !== this._grabSeq.get(id)) return;
             const result = this._keybindings.grab(id, accel, onActivate);
             if (result.ok || i >= GRAB_RETRY_DELAYS_MS.length) {
                 settle(result);
                 return;
             }
-            GLib.timeout_add(GLib.PRIORITY_DEFAULT, GRAB_RETRY_DELAYS_MS[i], () => {
+            const sourceId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, GRAB_RETRY_DELAYS_MS[i], () => {
+                this._grabRetryIds?.delete(id);
                 attempt(i + 1);
                 return GLib.SOURCE_REMOVE;
             });
+            this._grabRetryIds.set(id, sourceId);
         };
         attempt(0);
     }
@@ -274,6 +296,7 @@ export default class ClipletExtension extends Extension {
     // Nothing is guessed — this only ever runs with a holder identified,
     // and only from an action the user clicked.
     _takeOver(id, accel) {
+        if (!this._settings) return;   // notification outlived disable()
         const holders = listCustomHolders(accel);
         if (!holders.length) return;
 

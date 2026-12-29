@@ -12,6 +12,10 @@
 //
 // Captures text, file lists and (opt-in, enable-image-capture) images.
 // Images stay in memory only, capped at 8 MB each, and are never persisted.
+//
+// Every read is tagged with a generation number: disable(), a read timeout
+// or a newer read bumps it, and a callback whose generation is stale
+// returns before touching any state. Image transfers are also cancelled.
 
 import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
@@ -43,6 +47,8 @@ export class ClipboardCapture {
         this._pendingAfterFlight = false;
         this._pendingImageMimes = null;
         this._readDeadlineId = 0;
+        this._readGen = 0;             // bumped to invalidate in-flight reads
+        this._readCancellable = null;  // image transfer in flight
 
         this._lastHintedAt = 0;        // monotonic seconds
         this._capturedSinceHint = false;
@@ -85,7 +91,7 @@ export class ClipboardCapture {
             GLib.source_remove(this._debounceId);
             this._debounceId = 0;
         }
-        this._cancelReadDeadline();
+        this._cancelRead();
         this._inFlight = false;
         this._pendingAfterFlight = false;
         this._pendingImageMimes = null;
@@ -177,25 +183,33 @@ export class ClipboardCapture {
             return;
         }
         this._inFlight = true;
-        this._readTimedOut = false;
+        const gen = ++this._readGen;
         const clipboard = St.Clipboard.get_default();
+        // St.Clipboard.get_text takes no cancellable: the generation check
+        // drops a callback that arrives after a timeout or disable().
         clipboard.get_text(St.ClipboardType.CLIPBOARD, (clip, text) => {
+            if (gen !== this._readGen) return;   // P8: timed out, superseded or disabled
             this._cancelReadDeadline();
             this._inFlight = false;
-            if (this._readTimedOut) return;   // P8: deadline already dropped this read
             try {
                 this._onText(text);
             } finally {
                 this._resumeAfterFlight();
             }
         });
+        this._armReadDeadline('clipboard read timed out — entry dropped');
+    }
+
+    // P8: the callback lost its race with the timeout — drop this read.
+    _armReadDeadline(message) {
         this._readDeadlineId = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, READ_TIMEOUT_S, () => {
-            // P8: the callback lost its race with the timeout — drop this read.
             this._readDeadlineId = 0;
+            this._readGen++;
+            this._readCancellable?.cancel();
+            this._readCancellable = null;
             this._inFlight = false;
             this._pendingAfterFlight = false;
-            this._readTimedOut = true;
-            this._logOnce('timeout', 'clipboard read timed out — entry dropped');
+            this._logOnce('timeout', message);
             return GLib.SOURCE_REMOVE;
         });
     }
@@ -222,13 +236,22 @@ export class ClipboardCapture {
             return;
         }
         this._inFlight = true;
+        const gen = ++this._readGen;
+        const cancellable = new Gio.Cancellable();
+        this._readCancellable = cancellable;
         // Read through mutter's selection transfer — St.Clipboard's content
         // callback hands back a GLib.Bytes with broken ownership (get_size()
         // reads garbage), so the St path is unusable for anything but text.
         const selection = global.display.get_selection();
         const output = Gio.MemoryOutputStream.new_resizable();
         selection.transfer_async(Meta.SelectionType.SELECTION_CLIPBOARD, mimes[0],
-            IMAGE_MAX_BYTES, output, null, (sel, res) => {
+            IMAGE_MAX_BYTES, output, cancellable, (sel, res) => {
+                if (gen !== this._readGen) {
+                    // timed out, superseded or disabled: finish quietly, keep nothing
+                    try { sel.transfer_finish(res); } catch { /* cancelled */ }
+                    return;
+                }
+                this._readCancellable = null;
                 this._cancelReadDeadline();
                 this._inFlight = false;
                 try {
@@ -242,13 +265,7 @@ export class ClipboardCapture {
                     this._resumeAfterFlight();
                 }
             });
-        this._readDeadlineId = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, READ_TIMEOUT_S, () => {
-            this._readDeadlineId = 0;
-            this._inFlight = false;
-            this._pendingAfterFlight = false;
-            this._logOnce('timeout', 'image read timed out — entry dropped');
-            return GLib.SOURCE_REMOVE;
-        });
+        this._armReadDeadline('image read timed out — entry dropped');
     }
 
     _onImage(bytes, mimes) {
@@ -295,6 +312,14 @@ export class ClipboardCapture {
             GLib.source_remove(this._readDeadlineId);
             this._readDeadlineId = 0;
         }
+    }
+
+    // disable(): drop whatever read is in flight, its deadline included.
+    _cancelRead() {
+        this._readGen++;
+        this._cancelReadDeadline();
+        this._readCancellable?.cancel();
+        this._readCancellable = null;
     }
 
     _onText(text) {

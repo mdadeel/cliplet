@@ -21,6 +21,7 @@ class ClipletIndicator extends PanelMenu.Button {
         this._onOpen = onOpen;
         this._onPrefs = onPrefs;
         this._onJot = onJot;
+        this._deferIds = new Set();   // pending idle sources, removed in destroy()
 
         this._icon = new St.Icon({
             icon_name: 'cliplet-symbolic',
@@ -73,7 +74,11 @@ class ClipletIndicator extends PanelMenu.Button {
     // Menu activation closes the menu and releases its grab; opening the
     // modal popup in the same cycle can grab-battle, so defer one idle tick.
     _defer(cb) {
-        GLib.idle_add_once(GLib.PRIORITY_DEFAULT, cb);
+        const id = GLib.idle_add_once(GLib.PRIORITY_DEFAULT, () => {
+            this._deferIds.delete(id);
+            cb();
+        });
+        this._deferIds.add(id);
     }
 
     _updateVisibility() {
@@ -91,6 +96,9 @@ class ClipletIndicator extends PanelMenu.Button {
         for (const id of this._watchers || [])
             this._settings.disconnect(id);
         this._watchers = [];
+        for (const id of this._deferIds)
+            GLib.source_remove(id);
+        this._deferIds.clear();
         super.destroy();
     }
 });
