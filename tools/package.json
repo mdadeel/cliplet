@@ -1,14 +1,16 @@
 {
   "name": "tools",
   "version": "1.0.0",
-  "main": "index.js",
+  "private": true,
+  "description": "Design-mockup pipeline and test harness for the Cliplet GNOME Shell extension",
   "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1"
+    "test": "node test/run.mjs",
+    "build": "node build.js"
   },
-  "keywords": [],
-  "author": "",
+  "engines": {
+    "node": ">=20.11"
+  },
   "license": "ISC",
-  "description": "",
   "dependencies": {
     "@resvg/resvg-js": "^2.6.2"
   }
