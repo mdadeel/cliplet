@@ -4,6 +4,14 @@ Implementation of the V1 core from `docs/09` as revised by `docs/13` (R2) and
 the R3 fixed-window note. Installed for local review as
 `cliplet@review.local`.
 
+> **Historical note.** The verification log and the "in/out" table below
+> were written for the first review build. Several items marked *out* or
+> *memory-only* have since shipped: opt-in text-only history persistence
+> (`persist-history`, `src/persist.js`), opt-in image capture
+> (`enable-image-capture`, memory-only, 8 MB cap), per-app exclusions
+> (`excluded-apps`), snippets, the jot pad and OCR. The top-level
+> [README](../README.md) describes current behaviour.
+
 **Verified on this machine (Ubuntu 26.04.1, GNOME Shell 50.1, Wayland) via an
 isolated headless-shell harness** (`/tmp/cliplet-headless/`, the docs/05 §5.6
 pattern): extension loads ACTIVE; `enable()`/`disable()` clean with zero JS
@@ -22,15 +30,15 @@ both modes; emoji search returns results (1,380 build-time entries).
 | F6 pins (survive clear) | in |
 | F7 delete + single-level undo (Ctrl+Z / ⋯ menu, 4 s window) | in |
 | F8 sensitive suppression: hint check + re-offer window | in — see notes |
-| F9 memory-only | in; nothing touches disk |
+| F9 memory-only | in by default; history persistence is now opt-in (text only); snippets and jot pad are saved to `~/.config/cliplet/` (0600) |
 | F10 emoji: search, recents-by-use, tones, favourites | in |
 | F11 independent module toggles | in (disabled module = no signal, no data) |
 | F12 light/dark + accent | in (read at popup open) |
 | F13 keyboard-complete | in, with two deviations below |
 | F14 size caps (100 KiB/item default, 200 items) | in |
 | F15 startup deferral (`startup-complete` guard) | in |
-| F19 images | **out** (D4 deferred, as agreed for this build) |
-| F17 per-app exclusions | out (V3 prerequisite unverified) |
+| F19 images | out in this build; **since shipped** opt-in, memory-only |
+| F17 per-app exclusions | out in this build; **since shipped** (`excluded-apps`, name or app-id) |
 | F24 open-at-caret | out (V5 unverified; opens at pointer, falls to centre) |
 
 ## Known deviations (flag for design review)
@@ -46,8 +54,8 @@ both modes; emoji search returns results (1,380 build-time entries).
    window misfires either way, tune `REOFFER_WINDOW_S` in `src/capture.js`.
 4. **Undo** is Ctrl+Z / ⋯→Undo inside the popup (4 s toast), not a shell
    notification action.
-5. **Paste as plain text** (`Alt+Enter`) is identical to paste here: the store
-   is text-only, so every entry is already plain text.
+5. **Paste as plain text** (`Alt+Enter`) is identical to paste here: text
+   entries are stored as plain text only.
 6. **Conflict report** names only stock `org.gnome.shell.keybindings` owners
    (scanned live) and reports failed grabs as "another component owns it".
    Per V0b, anything more would be guessing.
@@ -96,7 +104,10 @@ treat copy-paste matrix results as V4 work.
 extension.js            lifecycle + wiring
 prefs.js                GTK4/Adw preferences (separate process)
 stylesheet.css          Direction A tokens, dark+light scoped classes
-src/capture.js          capture spine (P1–P8, hint + re-offer, masks)
+src/capture.js          capture spine (P1–P8): signal, reads, timers
+src/captureRules.js     pure capture decisions (hint, re-offer, masks, caps)
+src/persist.js          opt-in text-only history file
+src/privateFiles.js     owner-only writes under ~/.config/cliplet/
 src/store.js            memory store, pins, dedupe, undo
 src/injector.js         focus guard + virtual-device paste
 src/keybindings.js      grab/ungrab + conflict report

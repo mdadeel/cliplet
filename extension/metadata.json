@@ -1,7 +1,7 @@
 {
   "uuid": "cliplet@review.local",
   "name": "Cliplet",
-  "description": "Clipboard history and emoji picker in one popup. Review build: text-only capture, memory-only storage, no network.",
+  "description": "Clipboard history and emoji picker in one popup. Captures text, files and (opt-in) images; history is kept in memory unless you turn on text-only persistence. No network.",
   "shell-version": ["50"],
   "url": "",
   "settings-schema": "org.gnome.shell.extensions.cliplet"
