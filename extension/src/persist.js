@@ -3,12 +3,15 @@
 // this is the explicit opt-out of that default: a user setting turns it on,
 // masked (possible-secret) entries and image bytes are never written, and
 // turning the setting off deletes the file. Text only, capped by
-// history-size. File: ~/.config/cliplet/history.json.
+// history-size. File: ~/.config/cliplet/history.json, owner-only (0600 in a
+// 0700 directory; see privateFiles.js).
 //
 // No shell imports; safe in the prefs process if ever needed there.
 
 import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
+
+import { configPath, restrictToOwner, writePrivateAsync } from './privateFiles.js';
 
 const SAVE_DEBOUNCE_MS = 1500;
 
@@ -16,8 +19,7 @@ export class HistoryPersist {
     constructor({ settings, store }) {
         this._settings = settings;
         this._store = store;
-        const dir = GLib.build_filenamev([GLib.get_user_config_dir(), 'cliplet']);
-        this._path = GLib.build_filenamev([dir, 'history.json']);
+        this._path = configPath('history.json');
         this._debounceId = 0;
     }
 
@@ -29,6 +31,9 @@ export class HistoryPersist {
     // before capture starts; hash dedupe makes a re-load idempotent.
     load() {
         let parsed = null;
+        // a file written by an older build may still be group/world-readable
+        restrictToOwner(GLib.path_get_dirname(this._path));
+        restrictToOwner(this._path);
         try {
             const [, bytes] = GLib.file_get_contents(this._path);
             parsed = JSON.parse(new TextDecoder().decode(bytes));
@@ -69,14 +74,7 @@ export class HistoryPersist {
             ...this._store.pins.map((e) => ser(e, true)),
         ].filter(Boolean).slice(-this._settings.get_int('history-size'));
         try {
-            const dir = Gio.File.new_for_path(GLib.path_get_dirname(this._path));
-            try { dir.make_directory_with_parents(null); } catch { /* exists */ }
-            const file = Gio.File.new_for_path(this._path);
-            const json = JSON.stringify({ version: 1, entries });
-            const bytes = new GLib.Bytes(new TextEncoder().encode(json));
-            file.replace_contents_bytes_async(bytes, null, false, Gio.FileCreateFlags.NONE, null, (f, res) => {
-                try { f.replace_contents_finish(res); } catch { /* ignore */ }
-            });
+            writePrivateAsync(this._path, JSON.stringify({ version: 1, entries }));
         } catch (e) {
             console.warn(`[cliplet] history save failed: ${e.message}`);
         }
