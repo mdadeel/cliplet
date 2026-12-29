@@ -1,0 +1,48 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Test harness, schema and syntax checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install GLib tools (glib-compile-schemas)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libglib2.0-bin
+
+      - name: Strict schema compile
+        run: glib-compile-schemas --strict --dry-run extension/schemas/
+
+      - name: Syntax-check extension and harness JavaScript
+        run: |
+          find extension tools/test -name '*.js' -o -name '*.mjs' | sort | while read -r f; do
+            node --check "$f"
+          done
+
+      - name: Test harness
+        run: node tools/test/run.mjs
+
+      - name: Byte-compile Python tools
+        run: python3 -m py_compile tools/*.py
