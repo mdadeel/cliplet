@@ -85,15 +85,50 @@ glib-compile-schemas extension/schemas/     # required — the compiled schema i
 Requires GNOME Shell 50 (ESM extension, `settings-schema` metadata key).
 `extension/schemas/gschemas.compiled` is a build artefact and is deliberately
 not in git: GNOME Shell loads it as-is and never recompiles it, so a committed
-copy silently overrides the XML the moment the two disagree.
+copy silently overrides the XML the moment the two disagree. Re-run
+`glib-compile-schemas` after pulling a schema change.
+
+### Uninstall and remove data
+
+```sh
+gnome-extensions disable cliplet@review.local
+rm ~/.local/share/gnome-shell/extensions/cliplet@review.local   # the symlink
+rm -r ~/.config/cliplet/                                        # optional: your data
+dconf reset -f /org/gnome/shell/extensions/cliplet/             # optional: settings
+```
+
+Cliplet writes only these files outside the extension directory, all in
+`~/.config/cliplet/` (directory `0700`, files `0600`):
+
+| File | Written when | Contents |
+|---|---|---|
+| `history.json` | only with `persist-history` on; deleted when it is turned off | text history (no images, no masked entries) |
+| `snippets.json` | you add or edit a snippet | your snippets |
+| `jot.txt` | you type in the Jot Pad | the Jot Pad text |
+
+It also changes another component's settings in one case: the explicit
+**Take over** action in a shortcut-conflict notification releases the named
+custom shortcut in `org.gnome.settings-daemon.plugins.media-keys`; the
+previous binding is recorded and can be restored in **Preferences →
+Shortcuts**.
 
 ## Privacy & security
 
 - **No network, ever.** No telemetry, no sync, no downloads.
 - Clipboard contents live in memory; secrets from password managers are
-  detected by app hint and never stored.
+  detected by app hint (`x-kde-passwordManagerHint`) and never read or stored.
 - Disk persistence is opt-in (`persist-history`) and text-only — images and
-  masked secrets are never written. Turning it off deletes the file.
+  masked secrets are never written. Turning it off deletes the file. Files
+  under `~/.config/cliplet/` are readable by your user only (`0600` in a
+  `0700` directory).
+- **Limits of the secret heuristics.** Without the password-manager hint,
+  Cliplet masks only whole-clip shapes such as private-key headers, JWTs and
+  well-known API-token formats. A short password copied from an app that sets
+  no hint is stored and shown like any other text. For those apps use
+  **Pause capture** (panel menu) or add the app to `excluded-apps`
+  (Preferences).
+- Image capture is opt-in (`enable-image-capture`), memory-only, 8 MB per
+  image.
 
 ## FAQ
 
@@ -140,18 +175,27 @@ assets/      brand art — README logo, social preview card
 ## Development
 
 ```sh
-node tools/test/run.mjs                  # 52 assertions over emojiModule, store,
-                                         # transforms and the packaging invariants,
-                                         # plus a before/after perf report
-glib-compile-schemas extension/schemas/  # after ANY schema change
+node tools/test/run.mjs                  # test harness (Node >= 20.11, no installs):
+                                         # emoji index/search, store, transforms,
+                                         # capture rules, persistence + file modes,
+                                         # snippets, packaging invariants, and a
+                                         # before/after perf report
+glib-compile-schemas --strict extension/schemas/   # after ANY schema change
 python3 tools/gen_emoji_data.py          # regenerate extension/src/emojiData.js
                                          # (needs Python ≥ 3.12 for Unicode 15 names)
 ```
 
-`emojiModule.js`, `store.js`, `transforms.js`, `snippets.js` and `persist.js`
-keep out of `resource:///` on purpose: the harness stubs `gi://GLib` and
+`emojiModule.js`, `store.js`, `transforms.js`, `captureRules.js`,
+`privateFiles.js`, `snippets.js` and `persist.js` keep out of `resource:///`
+on purpose: the harness maps `gi://` imports to a small stub
+(`tools/test/gi-stub.mjs`, with file I/O backed by a temporary directory) and
 imports them under plain Node, and it fails on any module that reaches for
 shell internals.
+
+CI (`.github/workflows/ci.yml`) runs the harness, a strict schema compile and
+`py_compile` on the Python tools for every push and pull request. See
+[CONTRIBUTING.md](CONTRIBUTING.md) for the pull-request checklist and
+[SECURITY.md](SECURITY.md) for reporting vulnerabilities.
 
 **Timing the shell side.** `extension/src/perf.js` is an opt-in probe — free
 unless `CLIPLET_PERF=1` is in the shell's environment:
@@ -165,9 +209,10 @@ It reports `popup.open`, `emoji.search`, `emoji.refresh` (entries vs live
 cells) and `insert` with the delivery path actually used
 (`input-method` or `clipboard+chord`) and its latency.
 
-Design-time assets — the mockup SVG/PNG gallery and the research & design
-review docs — are kept out of the repository. Regenerate the gallery
-locally with `node tools/build.js` (or `python3 tools/gen.py` for SVGs
+The rendered mockup gallery (`previews/`) and the research & design review
+docs (`docs/`) are kept out of the repository; their sources (`tools/svg/`,
+`tools/emoji/`) are tracked. Regenerate the gallery locally with
+`cd tools && npm ci && node build.js` (or `python3 tools/gen.py` for SVGs
 only); `tools/check.py` enforces layout and content invariants. Emoji
 artwork used by the mockups is Google's Noto 3D emoji set (SIL OFL 1.1);
 the extension itself ships no emoji artwork — it renders through the

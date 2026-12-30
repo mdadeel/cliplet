@@ -1,19 +1,24 @@
-// Snippets (docs/15 §2.1): user-authored, frequently used text. The ONE
-// thing Cliplet persists — and deliberately so: snippets are written by the
-// user on purpose, which puts them outside the D3 rule (clipboard residue
-// never touches disk). The file lives in $XDG_CONFIG_HOME/cliplet/.
+// Snippets (docs/15 §2.1): user-authored, frequently used text. Always
+// saved — deliberately so: snippets are written by the user on purpose,
+// which puts them outside the D3 rule (clipboard residue stays off disk
+// unless persist-history is turned on; see persist.js). The file lives in $XDG_CONFIG_HOME/cliplet/ and is
+// owner-only (0600 in a 0700 directory; see privateFiles.js).
 //
 // No shell imports; used by both the shell process and the prefs process.
 
 import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
 
+import { configPath, restrictToOwner, writePrivateSync } from './privateFiles.js';
+
 export class Snippets {
     constructor() {
-        const dir = GLib.build_filenamev([GLib.get_user_config_dir(), 'cliplet']);
-        this._path = GLib.build_filenamev([dir, 'snippets.json']);
+        this._path = configPath('snippets.json');
         this._entries = [];
         this._loadedMtime = -1;
+        // a file written by an older build may still be group/world-readable
+        restrictToOwner(GLib.path_get_dirname(this._path));
+        restrictToOwner(this._path);
         this._load();
     }
 
@@ -56,10 +61,8 @@ export class Snippets {
 
     _save() {
         try {
-            const dir = Gio.File.new_for_path(GLib.path_get_dirname(this._path));
-            try { dir.make_directory_with_parents(null); } catch { /* exists */ }
             const json = JSON.stringify(this._entries.map((s) => ({ name: s.name, text: s.text })), null, 2);
-            GLib.file_set_contents(this._path, json);
+            writePrivateSync(this._path, json);
         } catch (e) {
             console.warn(`[cliplet] snippet save failed: ${e.message}`);
         }

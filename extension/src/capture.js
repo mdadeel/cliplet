@@ -1,7 +1,8 @@
 // The capture spine. The one rule (docs/05 P1): the owner-changed handler only
 // schedules deferred work — no I/O, no decode, no loops beyond the gate checks.
 //
-// Privacy rules (docs/06 §6.3):
+// Privacy rules (docs/06 §6.3), implemented as pure functions in
+// captureRules.js so they are tested under Node:
 //  1. MIME targets are inspected BEFORE any content read.
 //  2. Offers marked x-kde-passwordManagerHint are never read.
 //  3. The hint-less re-offer Mutter emits when the copying app exits is
@@ -9,8 +10,12 @@
 //     to hash it is deliberately NOT done — rule 1 wins over rule 3's wording.
 //  4. Heuristic secret shapes are captured but rendered masked.
 //
-// Images are D4-deferred in this review build: image-only offers are logged,
-// not captured, and never create rows.
+// Captures text, file lists and (opt-in, enable-image-capture) images.
+// Images stay in memory only, capped at 8 MB each, and are never persisted.
+//
+// Every read is tagged with a generation number: disable(), a read timeout
+// or a newer read bumps it, and a callback whose generation is stale
+// returns before touching any state. Image transfers are also cancelled.
 
 import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
@@ -19,21 +24,14 @@ import Meta from 'gi://Meta';
 import Shell from 'gi://Shell';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 
+import {
+    HINT_MIME, classifyOffer, isLikelyReoffer, looksLikeSecret,
+    truncateText, normalizeFileCopy, isExcludedApp,
+} from './captureRules.js';
+
 const DEBOUNCE_MS = 100;        // spec: 80–120 ms
 const READ_TIMEOUT_S = 5;       // P8: one slow caller loses one entry, never the session
-const REOFFER_WINDOW_S = 30;
-
-const HINT_MIME = 'x-kde-passwordManagerHint';
-
-const SECRET_PATTERNS = [
-    /^-----BEGIN [A-Z ]*PRIVATE KEY/,
-    /^eyJ[\w-]+\.[\w-]+\./,                        // JWT
-    /^(AKIA|ASIA)[0-9A-Z]{16}$/,                   // AWS access key
-    /^gh[pousr]_[A-Za-z0-9]{36,}$/,                // GitHub tokens
-    /^sk-[A-Za-z0-9_-]{20,}$/,                     // OpenAI-style keys
-    /^xox[baprs]-/,                                // Slack tokens
-    /^[A-Za-z0-9+/=_-]{40,}$/,                     // opaque long token
-];
+const IMAGE_MAX_BYTES = 8 * 1024 * 1024;
 
 export class ClipboardCapture {
     constructor({ settings, store, onChanged, multicopy = null }) {
@@ -49,6 +47,8 @@ export class ClipboardCapture {
         this._pendingAfterFlight = false;
         this._pendingImageMimes = null;
         this._readDeadlineId = 0;
+        this._readGen = 0;             // bumped to invalidate in-flight reads
+        this._readCancellable = null;  // image transfer in flight
 
         this._lastHintedAt = 0;        // monotonic seconds
         this._capturedSinceHint = false;
@@ -91,7 +91,7 @@ export class ClipboardCapture {
             GLib.source_remove(this._debounceId);
             this._debounceId = 0;
         }
-        this._cancelReadDeadline();
+        this._cancelRead();
         this._inFlight = false;
         this._pendingAfterFlight = false;
         this._pendingImageMimes = null;
@@ -127,8 +127,7 @@ export class ClipboardCapture {
         this._suppressOwnSet = false;
 
         const now = GLib.get_monotonic_time() / GLib.USEC_PER_SEC;
-        const sensitive = mimes.includes(HINT_MIME);
-        const visibleMimes = mimes.filter((m) => m !== HINT_MIME).sort();
+        const { sensitive, hasText, imageMimes } = classifyOffer(mimes);
 
         if (sensitive) {
             this._lastHintedAt = now;
@@ -137,27 +136,24 @@ export class ClipboardCapture {
             return;
         }
 
-        // The hint-less re-offer: emitted by mutter when the copying app exits.
-        // Heuristic, and honest about it: a memory-resident source (not a live
-        // Wayland/X11 client source) shortly after a hinted skip, with nothing
-        // legitimately captured in between, is treated as the re-offer.
-        const isMemorySource = this._isMemorySource(newOwner);
-        const inWindow = (now - this._lastHintedAt) < REOFFER_WINDOW_S;
-        if (!wasOwnSet && !this._capturedSinceHint && inWindow && isMemorySource) {
+        // The hint-less re-offer (see isLikelyReoffer in captureRules.js).
+        if (isLikelyReoffer({
+            wasOwnSet,
+            capturedSinceHint: this._capturedSinceHint,
+            now,
+            lastHintedAt: this._lastHintedAt,
+            isMemorySource: this._isMemorySource(newOwner),
+        })) {
             this._logOnce('reoffer', 'hint-less re-offer suppressed');
             return;
         }
         if (wasOwnSet) return;   // our own paste-path write — never history
 
-        const imageOnly = visibleMimes.some((m) => m.startsWith('image/'));
-        const hasText = visibleMimes.some((m) => m.startsWith('text/') || m === 'UTF8_STRING' ||
-            m === 'STRING' || m === 'TEXT' || m === 'COMPOUND_TEXT' ||
-            m === 'text/uri-list' || m === 'x-special/gnome-copied-files');
-
         if (!hasText) {
-            if (imageOnly && this._settings.get_boolean('enable-image-capture')) {
-                this._readImage(visibleMimes.filter((m) => m.startsWith('image/')));
-            } else if (imageOnly) {
+            const hasImage = imageMimes.length > 0;
+            if (hasImage && this._settings.get_boolean('enable-image-capture')) {
+                this._readImage(imageMimes);
+            } else if (hasImage) {
                 this._logOnce('image', 'image offer — capture disabled (enable in Preferences)');
             }
             return;
@@ -187,25 +183,33 @@ export class ClipboardCapture {
             return;
         }
         this._inFlight = true;
-        this._readTimedOut = false;
+        const gen = ++this._readGen;
         const clipboard = St.Clipboard.get_default();
+        // St.Clipboard.get_text takes no cancellable: the generation check
+        // drops a callback that arrives after a timeout or disable().
         clipboard.get_text(St.ClipboardType.CLIPBOARD, (clip, text) => {
+            if (gen !== this._readGen) return;   // P8: timed out, superseded or disabled
             this._cancelReadDeadline();
             this._inFlight = false;
-            if (this._readTimedOut) return;   // P8: deadline already dropped this read
             try {
                 this._onText(text);
             } finally {
                 this._resumeAfterFlight();
             }
         });
+        this._armReadDeadline('clipboard read timed out — entry dropped');
+    }
+
+    // P8: the callback lost its race with the timeout — drop this read.
+    _armReadDeadline(message) {
         this._readDeadlineId = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, READ_TIMEOUT_S, () => {
-            // P8: the callback lost its race with the timeout — drop this read.
             this._readDeadlineId = 0;
+            this._readGen++;
+            this._readCancellable?.cancel();
+            this._readCancellable = null;
             this._inFlight = false;
             this._pendingAfterFlight = false;
-            this._readTimedOut = true;
-            this._logOnce('timeout', 'clipboard read timed out — entry dropped');
+            this._logOnce('timeout', message);
             return GLib.SOURCE_REMOVE;
         });
     }
@@ -232,13 +236,22 @@ export class ClipboardCapture {
             return;
         }
         this._inFlight = true;
+        const gen = ++this._readGen;
+        const cancellable = new Gio.Cancellable();
+        this._readCancellable = cancellable;
         // Read through mutter's selection transfer — St.Clipboard's content
         // callback hands back a GLib.Bytes with broken ownership (get_size()
         // reads garbage), so the St path is unusable for anything but text.
         const selection = global.display.get_selection();
         const output = Gio.MemoryOutputStream.new_resizable();
         selection.transfer_async(Meta.SelectionType.SELECTION_CLIPBOARD, mimes[0],
-            8 * 1024 * 1024, output, null, (sel, res) => {
+            IMAGE_MAX_BYTES, output, cancellable, (sel, res) => {
+                if (gen !== this._readGen) {
+                    // timed out, superseded or disabled: finish quietly, keep nothing
+                    try { sel.transfer_finish(res); } catch { /* cancelled */ }
+                    return;
+                }
+                this._readCancellable = null;
                 this._cancelReadDeadline();
                 this._inFlight = false;
                 try {
@@ -252,19 +265,13 @@ export class ClipboardCapture {
                     this._resumeAfterFlight();
                 }
             });
-        this._readDeadlineId = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, READ_TIMEOUT_S, () => {
-            this._readDeadlineId = 0;
-            this._inFlight = false;
-            this._pendingAfterFlight = false;
-            this._logOnce('timeout', 'image read timed out — entry dropped');
-            return GLib.SOURCE_REMOVE;
-        });
+        this._armReadDeadline('image read timed out — entry dropped');
     }
 
     _onImage(bytes, mimes) {
         const size = bytes?.get_size?.() ?? bytes?.length ?? 0;
         if (!bytes || size === 0) return;
-        if (size > 8 * 1024 * 1024) {
+        if (size > IMAGE_MAX_BYTES) {
             this._logOnce('imgbig', 'image over 8 MB — dropped');
             return;
         }
@@ -307,6 +314,14 @@ export class ClipboardCapture {
         }
     }
 
+    // disable(): drop whatever read is in flight, its deadline included.
+    _cancelRead() {
+        this._readGen++;
+        this._cancelReadDeadline();
+        this._readCancellable?.cancel();
+        this._readCancellable = null;
+    }
+
     _onText(text) {
         if (text === null || text === undefined || text.length === 0) return;
 
@@ -321,18 +336,8 @@ export class ClipboardCapture {
         }
 
         const cap = this._settings.get_int('text-cap-kb') * 1024;
-        let truncated = false;
-        if (text.length > cap) {
-            let end = cap;
-            if (end > 0 && end < text.length) {
-                const code = text.charCodeAt(end - 1);
-                if (code >= 0xD800 && code <= 0xDBFF) {
-                    end--; // don't split surrogate pair
-                }
-            }
-            text = text.slice(0, end);
-            truncated = true;
-        }
+        let truncated;
+        ({ text, truncated } = truncateText(text, cap));
 
         // Our own paste-path writes must not enter history.
         if (this._suppressOwnSet) {
@@ -340,20 +345,11 @@ export class ClipboardCapture {
             return;
         }
 
-        // File copies (Nautilus & friends): uri lists arrive through the
-        // text read, either prefixed with the gnome-copied-files marker or
-        // as bare file:// URIs. Normalized to one URI per line.
-        let kind = null;
-        if (/^x-special\/gnome-copied-files/.test(text)) {
-            text = text.replace(/^x-special\/gnome-copied-files\n?/, '')
-                .replace(/^(copy|cut|link)\n?/, '')
-                .split('\0').filter(Boolean).join('\n');
-            kind = 'files';
-        } else if (/^file:\/\//m.test(text)) {
-            kind = 'files';
-        }
+        // File copies (Nautilus & friends): one URI per line, kind 'files'.
+        let kind;
+        ({ text, kind } = normalizeFileCopy(text));
 
-        const masked = SECRET_PATTERNS.some((re) => re.test(text));
+        const masked = looksLikeSecret(text);
 
         // MultiCopy: while collecting, copies join the queue instead of the
         // history. The queue is merged on stop or pasted as one joined text.
@@ -406,13 +402,7 @@ export class ClipboardCapture {
     // even when the display name is localized).
     _isExcluded(appName, appId = '') {
         const id = appId || this._sourceAppId();
-        return this._settings.get_strv('excluded-apps')
-            .some((e) => {
-                if (!e) return false;
-                const needle = e.toLowerCase();
-                return appName.toLowerCase().includes(needle) ||
-                    id.toLowerCase().includes(needle);
-            });
+        return isExcludedApp(this._settings.get_strv('excluded-apps'), appName, id);
     }
 
     // Called by the injector before it writes the clipboard on our behalf.

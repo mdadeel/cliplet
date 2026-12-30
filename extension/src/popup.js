@@ -213,6 +213,7 @@ export class PopupShell {
         this._entryRows = [];         // visible entry rows in list order
         this._searchDebounceId = 0;
         this._toastId = 0;
+        this._flashId = 0;      // 60 ms click-flash before a paste
         this._closeAfter = null;
         this._releaseTimerId = 0;
         this._heldMods = new Set();
@@ -806,6 +807,11 @@ export class PopupShell {
         if (this._toastId) {
             GLib.source_remove(this._toastId);
             this._toastId = 0;
+        }
+        // a pending click-flash would paste through a destroyed popup
+        if (this._flashId) {
+            GLib.source_remove(this._flashId);
+            this._flashId = 0;
         }
     }
 
@@ -1740,9 +1746,11 @@ export class PopupShell {
             go();
             return;
         }
+        if (this._flashId) return;   // already flashing toward a paste
         actor.add_style_class_name('cliplet-flash');
         this._flashActor = actor;
-        GLib.timeout_add(GLib.PRIORITY_DEFAULT, 60, () => {
+        this._flashId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 60, () => {
+            this._flashId = 0;
             this._clearFlash();
             go();
             return GLib.SOURCE_REMOVE;

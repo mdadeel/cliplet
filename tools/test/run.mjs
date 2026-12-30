@@ -11,15 +11,39 @@
 
 import { register } from 'node:module';
 import { pathToFileURL } from 'node:url';
-import { readFileSync, existsSync, mkdtempSync, copyFileSync } from 'node:fs';
+import {
+    readFileSync, existsSync, mkdtempSync, copyFileSync, mkdirSync, writeFileSync,
+    statSync, lstatSync, chmodSync, symlinkSync, rmSync,
+} from 'node:fs';
 import { execFileSync } from 'node:child_process';
 
 register('./hooks.mjs', pathToFileURL(`${import.meta.dirname}/`));
+
+// File-backed modules write under $XDG_CONFIG_HOME/cliplet; the gi stub maps
+// that to $CLIPLET_TEST_CONFIG_DIR, re-pointed at a fresh temp dir per test.
+// A typical umask, so a mode that is not set explicitly shows up as 0644/0755.
+process.umask(0o022);
+const tempDirs = [];
+function freshConfigDir() {
+    const dir = mkdtempSync('/tmp/cliplet-test-config-');
+    tempDirs.push(dir);
+    process.env.CLIPLET_TEST_CONFIG_DIR = dir;
+    return dir;
+}
+process.on('exit', () => {
+    for (const dir of tempDirs) rmSync(dir, { recursive: true, force: true });
+});
+freshConfigDir();
+const modeOf = (path) => (lstatSync(path).mode & 0o777).toString(8);
 
 const SRC = '../../extension/src';
 const { EmojiModule } = await import(`${SRC}/emojiModule.js`);
 const { MemoryStore } = await import(`${SRC}/store.js`);
 const { TRANSFORMS } = await import(`${SRC}/transforms.js`);
+const { HistoryPersist } = await import(`${SRC}/persist.js`);
+const { Snippets } = await import(`${SRC}/snippets.js`);
+const { restrictToOwner } = await import(`${SRC}/privateFiles.js`);
+const rules = await import(`${SRC}/captureRules.js`);
 
 // ---------------------------------------------------------------- framework
 let pass = 0, fail = 0;
@@ -384,6 +408,228 @@ it('restores a persisted session without re-saving it', () => {
     eq(dirty, 0, 'restore must not schedule a save');
     eq(s.pins.length, 1);
     eq(s.recent.length, 1);
+});
+
+// ============================================================ capture rules
+describe('capture rules (privacy gates, pure)');
+
+it('flags the password-manager hint before any read and hides it from the targets', () => {
+    const r = rules.classifyOffer(['text/plain', rules.HINT_MIME, 'UTF8_STRING']);
+    eq(r.sensitive, true, 'sensitive');
+    eq(r.visibleMimes.join(','), 'UTF8_STRING,text/plain', 'visible targets, sorted, hint removed');
+    eq(rules.classifyOffer(['text/plain']).sensitive, false, 'no hint');
+    eq(rules.classifyOffer(null).visibleMimes.length, 0, 'null offer');
+});
+
+it('recognises every text-readable target and separates image targets', () => {
+    for (const m of ['text/plain;charset=utf-8', 'UTF8_STRING', 'STRING', 'TEXT', 'COMPOUND_TEXT',
+        'text/uri-list', 'x-special/gnome-copied-files'])
+        eq(rules.classifyOffer([m]).hasText, true, m);
+    const img = rules.classifyOffer(['image/png', 'image/jpeg', 'application/x-foo']);
+    eq(img.hasText, false, 'image-only offer has no text');
+    eq(img.imageMimes.join(','), 'image/jpeg,image/png', 'image targets');
+    eq(rules.classifyOffer(['application/x-foo']).imageMimes.length, 0, 'opaque offer');
+});
+
+it('suppresses the hint-less re-offer only inside the window, from a memory source, with nothing captured since', () => {
+    const base = { wasOwnSet: false, capturedSinceHint: false, now: 1000, lastHintedAt: 990, isMemorySource: true };
+    eq(rules.isLikelyReoffer(base), true, 'classic re-offer');
+    eq(rules.isLikelyReoffer({ ...base, wasOwnSet: true }), false, 'our own write');
+    eq(rules.isLikelyReoffer({ ...base, capturedSinceHint: true }), false, 'a real copy happened since');
+    eq(rules.isLikelyReoffer({ ...base, isMemorySource: false }), false, 'live client source');
+    eq(rules.isLikelyReoffer({ ...base, now: 990 + rules.REOFFER_WINDOW_S }), false, 'window closed');
+    eq(rules.isLikelyReoffer({ ...base, lastHintedAt: 0, now: 123456 }), false, 'never hinted');
+});
+
+it('masks whole-string secret shapes and documents what it cannot see', () => {
+    // built at runtime so the repo holds no secret-shaped literals
+    const shapes = [
+        `-----BEGIN ${'OPENSSH '}PRIVATE KEY-----\nabc`,
+        `eyJ${'a'.repeat(10)}.${'b'.repeat(10)}.sig`,
+        `AKIA${'A'.repeat(16)}`,
+        `ghp_${'A'.repeat(36)}`,
+        `sk-${'a'.repeat(24)}`,
+        `xoxb-${'1'.repeat(10)}`,
+        'Q'.repeat(40),
+    ];
+    for (const t of shapes) eq(rules.looksLikeSecret(t), true, `${t.slice(0, 6)}… must be masked`);
+    eq(rules.looksLikeSecret('see you at 3'), false, 'ordinary text');
+    eq(rules.looksLikeSecret(`token: ghp_${'A'.repeat(36)}`), false, 'not anchored: embedded token is not recognised');
+    eq(rules.looksLikeSecret('hunter2'), false, 'short passwords without a hint are not recognised (README says so)');
+});
+
+it('truncates at the cap without splitting a surrogate pair', () => {
+    eq(rules.truncateText('abc', 3).truncated, false, 'at cap');
+    const cut = rules.truncateText('abcdef', 4);
+    eq(cut.text, 'abcd');
+    eq(cut.truncated, true);
+    const emoji = rules.truncateText('ab\u{1F602}cd', 3);   // cap lands between the two halves
+    eq(emoji.text, 'ab', 'high surrogate dropped with its pair');
+    eq(emoji.truncated, true);
+    eq(rules.truncateText('abc', 0).text, '', 'zero cap');
+});
+
+it('normalises file copies to one URI per line', () => {
+    const nautilus = rules.normalizeFileCopy('x-special/gnome-copied-files\ncopy\nfile:///a\0file:///b\0');
+    eq(nautilus.kind, 'files');
+    eq(nautilus.text, 'file:///a\nfile:///b');
+    eq(rules.normalizeFileCopy('x-special/gnome-copied-files\ncut\nfile:///c').text, 'file:///c', 'cut marker');
+    const bare = rules.normalizeFileCopy('notes\nfile:///home/u/x.txt');
+    eq(bare.kind, 'files', 'a file:// line anywhere');
+    eq(bare.text, 'notes\nfile:///home/u/x.txt', 'bare lists are kept as-is');
+    eq(rules.normalizeFileCopy('https://example.org').kind, null, 'not a file copy');
+});
+
+it('excludes apps by name or desktop id, case-insensitively', () => {
+    const list = ['keepassxc', '', 'Org.Gnome.Terminal'];
+    eq(rules.isExcludedApp(list, 'KeePassXC', ''), true, 'by name');
+    eq(rules.isExcludedApp(list, 'Terminal', 'org.gnome.Terminal.desktop'), true, 'by id');
+    eq(rules.isExcludedApp(list, 'gedit', 'org.gnome.gedit.desktop'), false, 'not listed');
+    eq(rules.isExcludedApp([''], 'anything', 'any.id'), false, 'empty entries match nothing');
+    eq(rules.isExcludedApp(null, 'x', 'y'), false, 'no list');
+});
+
+// ============================================================== persistence
+describe('history persistence (opt-in, privacy-filtered, owner-only)');
+
+function persistSettings({ persist = true, size = 200 } = {}) {
+    return {
+        get_boolean: (k) => (k === 'persist-history' ? persist : false),
+        get_int: (k) => (k === 'history-size' ? size : 0),
+    };
+}
+function newPersist(opts) {
+    const store = new MemoryStore(50);
+    const persist = new HistoryPersist({ settings: persistSettings(opts), store });
+    return { store, persist };
+}
+const readHistory = (persist) => JSON.parse(readFileSync(persist.path, 'utf8'));
+
+it('writes history.json 0600 inside a 0700 directory, whatever the umask', () => {
+    const root = freshConfigDir();
+    const { store, persist } = newPersist();
+    store.add({ text: 'hello', app: 'gedit', time: 1 });
+    persist.save();
+    eq(persist.path, `${root}/cliplet/history.json`, 'path');
+    eq(modeOf(`${root}/cliplet`), '700', 'directory mode');
+    eq(modeOf(persist.path), '600', 'file mode');
+});
+
+it('never writes masked entries or image bytes, and keeps pins last', () => {
+    freshConfigDir();
+    const { store, persist } = newPersist();
+    const pinned = store.add({ text: 'pinned note', app: 'a', time: 1 });
+    store.pin(pinned);
+    store.add({ text: 'ghp_secretlookingvalue', app: 'term', time: 2, masked: true });
+    store.add({ text: '', app: 'img', time: 3, kind: 'image', bytes: new Uint8Array([1, 2, 3]), mime: 'image/png' });
+    store.add({ text: 'older', app: 'a', time: 4 });
+    store.add({ text: 'newer', app: 'a', time: 5 });
+    persist.save();
+    const saved = readHistory(persist);
+    eq(saved.version, 1, 'format version');
+    eq(saved.entries.map((e) => e.text).join('|'), 'older|newer|pinned note', 'oldest-first, pins last');
+    eq(saved.entries.at(-1).pinned, true, 'pin flag kept');
+    const raw = readFileSync(persist.path, 'utf8');
+    ok(!raw.includes('ghp_'), 'masked text reached the disk');
+    ok(!raw.includes('image'), 'image entry reached the disk');
+});
+
+it('caps the saved list at history-size, dropping the oldest recents first', () => {
+    freshConfigDir();
+    const store = new MemoryStore(50);
+    const persist = new HistoryPersist({ settings: persistSettings({ size: 2 }), store });
+    for (const t of ['a', 'b', 'c']) store.add({ text: t, app: '', time: 1 });
+    persist.save();
+    eq(readHistory(persist).entries.map((e) => e.text).join(''), 'bc');
+});
+
+it('round-trips a saved session and drops masked entries found on disk', () => {
+    const root = freshConfigDir();
+    mkdirSync(`${root}/cliplet`, { mode: 0o700 });
+    writeFileSync(`${root}/cliplet/history.json`, JSON.stringify({
+        version: 1,
+        entries: [
+            { text: 'first', app: 'a', time: 1 },
+            { text: 'hand-edited secret', app: 'a', time: 2, masked: true },
+            { text: 'pin', app: 'a', time: 3, pinned: true },
+        ],
+    }), { mode: 0o600 });
+    const { store, persist } = newPersist();
+    eq(persist.load(), 2, 'restored count');
+    eq(store.recent.map((e) => e.text).join('|'), 'first');
+    eq(store.pins.map((e) => e.text).join('|'), 'pin');
+});
+
+it('tightens a history file and directory left world-readable by an older build', () => {
+    const root = freshConfigDir();
+    mkdirSync(`${root}/cliplet`, { mode: 0o755 });
+    chmodSync(`${root}/cliplet`, 0o755);
+    writeFileSync(`${root}/cliplet/history.json`, JSON.stringify({ version: 1, entries: [] }));
+    chmodSync(`${root}/cliplet/history.json`, 0o644);
+    const { persist } = newPersist();
+    persist.load();
+    eq(modeOf(`${root}/cliplet`), '700', 'directory mode after load');
+    eq(modeOf(persist.path), '600', 'file mode after load');
+});
+
+it('starts empty on a missing or corrupt file', () => {
+    const root = freshConfigDir();
+    eq(newPersist().persist.load(), 0, 'missing file');
+    mkdirSync(`${root}/cliplet`, { mode: 0o700 });
+    writeFileSync(`${root}/cliplet/history.json`, '{not json');
+    eq(newPersist().persist.load(), 0, 'corrupt file');
+});
+
+it('schedules nothing while persist-history is off, and clear() deletes the file', () => {
+    freshConfigDir();
+    const off = newPersist({ persist: false });
+    off.store.add({ text: 'x', app: '', time: 1 });
+    off.persist.schedule();
+    ok(!existsSync(off.persist.path), 'saved although persistence is off');
+
+    const on = newPersist();
+    on.store.add({ text: 'x', app: '', time: 1 });
+    on.persist.save();
+    ok(existsSync(on.persist.path), 'precondition: file written');
+    on.persist.clear();
+    ok(!existsSync(on.persist.path), 'clear() must delete the residue');
+});
+
+describe('snippets file (owner-only)');
+
+it('writes snippets.json 0600 inside a 0700 directory and reads it back', () => {
+    const root = freshConfigDir();
+    const s = new Snippets();
+    eq(s.set('  sig  ', 'Best regards'), 'sig', 'name is trimmed');
+    eq(modeOf(`${root}/cliplet`), '700', 'directory mode');
+    eq(modeOf(s.path), '600', 'file mode');
+    const again = new Snippets();
+    eq(again.list().map((x) => `${x.name}=${x.text}`).join(), 'sig=Best regards', 'round trip');
+});
+
+it('tightens a snippets file left world-readable by an older build', () => {
+    const root = freshConfigDir();
+    mkdirSync(`${root}/cliplet`);
+    chmodSync(`${root}/cliplet`, 0o755);
+    writeFileSync(`${root}/cliplet/snippets.json`, JSON.stringify([{ name: 'a', text: 'b' }]));
+    chmodSync(`${root}/cliplet/snippets.json`, 0o644);
+    const s = new Snippets();
+    eq(s.list().length, 1, 'existing snippets still load');
+    eq(modeOf(`${root}/cliplet`), '700', 'directory mode');
+    eq(modeOf(s.path), '600', 'file mode');
+});
+
+it('restrictToOwner leaves symlinks and missing paths alone', () => {
+    const root = freshConfigDir();
+    const target = `${root}/target.txt`;
+    writeFileSync(target, 'x');
+    chmodSync(target, 0o644);
+    symlinkSync(target, `${root}/link.txt`);
+    eq(restrictToOwner(`${root}/link.txt`), false, 'symlink');
+    eq((statSync(target).mode & 0o777).toString(8), '644', 'symlink target must not change');
+    eq(restrictToOwner(`${root}/missing`), false, 'missing path');
+    eq(restrictToOwner(target), true, 'regular file');
+    eq(modeOf(target), '600');
 });
 
 // ====================================================================== perf

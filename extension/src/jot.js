@@ -1,7 +1,8 @@
 // Jot Pad (docs/15 §3.2): a small always-on-top floating scratch pad.
 // Non-modal (no grab — the user works in other windows while it stays
 // visible), draggable by its header, autosaves to
-// ~/.config/cliplet/jot.txt (user-authored content, like snippets).
+// ~/.config/cliplet/jot.txt (user-authored content, like snippets),
+// owner-only (0600 in a 0700 directory; see privateFiles.js).
 
 import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
@@ -9,6 +10,8 @@ import GObject from 'gi://GObject';
 import St from 'gi://St';
 import Clutter from 'gi://Clutter';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
+
+import { configPath, restrictToOwner, writePrivateAsync } from './privateFiles.js';
 
 // Drag header as a registered subclass: event *signals* on plain St.Widgets
 // throw per event on Shell 50 (the source of the "slow" complaint).
@@ -28,8 +31,7 @@ const JotHeader = GObject.registerClass({
 
 export class JotPad {
     constructor() {
-        const dir = GLib.build_filenamev([GLib.get_user_config_dir(), 'cliplet']);
-        this._path = GLib.build_filenamev([dir, 'jot.txt']);
+        this._path = configPath('jot.txt');
         this._actor = null;
         this._saveId = 0;
         this._text = this._load();
@@ -40,6 +42,8 @@ export class JotPad {
     }
 
     _load() {
+        restrictToOwner(GLib.path_get_dirname(this._path));
+        restrictToOwner(this._path);
         try {
             const [, bytes] = GLib.file_get_contents(this._path);
             return new TextDecoder().decode(bytes);
@@ -170,13 +174,7 @@ export class JotPad {
         if (!this._clutterText) return;
         this._text = this._clutterText.text;
         try {
-            const dir = Gio.File.new_for_path(GLib.path_get_dirname(this._path));
-            try { dir.make_directory_with_parents(null); } catch { /* exists */ }
-            const file = Gio.File.new_for_path(this._path);
-            const bytes = new GLib.Bytes(new TextEncoder().encode(this._text));
-            file.replace_contents_bytes_async(bytes, null, false, Gio.FileCreateFlags.NONE, null, (f, res) => {
-                try { f.replace_contents_finish(res); } catch { /* ignore */ }
-            });
+            writePrivateAsync(this._path, this._text);
         } catch (e) {
             console.warn(`[cliplet] jot save failed: ${e.message}`);
         }
